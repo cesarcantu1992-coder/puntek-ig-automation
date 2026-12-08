@@ -18,6 +18,11 @@ nunca se escriben en este archivo ni en el chat):
   IG_BUSINESS_ACCOUNT_ID  ID numérico de la cuenta de Instagram business (ig-user-id)
   IG_ACCESS_TOKEN         Token de acceso de larga duración de la Graph API
  
+Columnas opcionales del Sheet (solo para Reels):
+  Portada URL             URL pública de una imagen JPEG para usar como portada (cover_url)
+  Thumb offset (ms)       Milisegundo del video a usar como portada (thumb_offset);
+                          si hay Portada URL, Meta ignora este valor
+
 Variables opcionales:
   GRAPH_API_VERSION       Default "v21.0" — súbela si Meta la deprecó
   STATE_PATH              Default "state/published_state.json"
@@ -46,6 +51,9 @@ COL_MEDIA = "Media URL(s) (separadas por coma si es carrusel)"
 COL_CAPTION = "Caption"
 COL_ESTADO = "Estado"
 COL_ID = "ID"
+# Columnas opcionales (solo Reels). Si no existen en el Sheet, todo funciona como antes.
+COL_PORTADA = "Portada URL"                 # columna H: URL pública de la portada (JPEG)
+COL_THUMB_OFFSET = "Thumb offset (ms)"      # columna I: milisegundo del video a usar como portada
  
  
 def load_state():
@@ -126,16 +134,47 @@ def publish_carousel(media_urls, caption):
     return graph_post(f"{IG_USER_ID}/media_publish", creation_id=creation_id)
  
  
-def publish_video(video_url, caption, as_reel=True):
+def parse_thumb_offset(value):
+    """Devuelve un entero >= 0 (ms) o None si está vacío o es inválido."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        offset = int(float(value))
+    except ValueError:
+        print(f"[WARN] thumb_offset inválido '{value}', se ignora.")
+        return None
+    if offset < 0:
+        print(f"[WARN] thumb_offset negativo '{value}', se ignora.")
+        return None
+    return offset
+
+
+def publish_video(video_url, caption, as_reel=True, cover_url=None, thumb_offset=None):
     media_type = "REELS" if as_reel else "VIDEO"
-    container = graph_post(
-        f"{IG_USER_ID}/media",
-        media_type=media_type,
-        video_url=video_url,
-        caption=caption,
-    )
-    creation_id = container["id"]
-    wait_for_container(creation_id)
+    params = dict(media_type=media_type, video_url=video_url, caption=caption)
+    # cover_url y thumb_offset solo aplican a Reels. Si se mandan ambos, Meta usa
+    # cover_url e ignora thumb_offset.
+    if as_reel and cover_url:
+        params["cover_url"] = cover_url
+    elif as_reel and thumb_offset is not None:
+        params["thumb_offset"] = thumb_offset
+
+    try:
+        container = graph_post(f"{IG_USER_ID}/media", **params)
+        creation_id = container["id"]
+        wait_for_container(creation_id)
+    except Exception as e:
+        if "cover_url" not in params and "thumb_offset" not in params:
+            raise
+        # La portada es opcional: si Meta la rechaza (p. ej. no es JPEG), el Reel
+        # se publica igual con la portada por defecto en vez de quedarse sin salir.
+        print(f"[WARN] fallo con portada personalizada ({e}); se reintenta sin portada.")
+        params.pop("cover_url", None)
+        params.pop("thumb_offset", None)
+        container = graph_post(f"{IG_USER_ID}/media", **params)
+        creation_id = container["id"]
+        wait_for_container(creation_id)
     return graph_post(f"{IG_USER_ID}/media_publish", creation_id=creation_id)
  
  
@@ -181,7 +220,12 @@ def main():
             elif tipo == "carrusel":
                 publish_carousel(urls, caption)
             elif tipo in ("reel", "video"):
-                publish_video(urls[0], caption, as_reel=True)
+                cover_url = (row.get(COL_PORTADA) or "").strip() or None
+                thumb_offset = parse_thumb_offset(row.get(COL_THUMB_OFFSET))
+                publish_video(
+                    urls[0], caption, as_reel=True,
+                    cover_url=cover_url, thumb_offset=thumb_offset,
+                )
             else:
                 print(f"[WARN] {row_id}: tipo desconocido '{tipo}', se salta.")
                 continue
